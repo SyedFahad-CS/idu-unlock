@@ -203,6 +203,18 @@ class Api:
     def _ok(reply: dict) -> bool:
         return reply.get("status") == "OK" or str(reply.get("code", "")).startswith("OK_")
 
+    @staticmethod
+    def _split_session_token(token: str) -> tuple[str, str | None]:
+        """Split the login token into the bearer and sysauth halves.
+
+        Most builds join the halves with ``-``, but some stock JIDU6101
+        firmware hands them back separated by a space.
+        """
+        parts = re.split(r"[-\s]", token, maxsplit=1)
+        bearer = parts[0].strip()
+        session = parts[1].strip() if len(parts) > 1 else None
+        return bearer, session or None
+
     # -- session ----------------------------------------------------------- #
     def connect(self, user: str, password: str, patience: int = 900) -> Device:
         self.call("preLogin")
@@ -214,18 +226,24 @@ class Api:
             code = reply.get("code")
             if self._ok(reply):
                 break
-            if code == "ERR_LOGIN_DUPLICATE_ADMIN":
-                # A sitting session can be taken over the way the vendor's own
-                # web UI does it: answer the refusal with postLogin naming that
-                # session's loggedId. Waiting is not an option on some units —
-                # the slot never expires, so the retry loop below only burns the
-                # whole patience budget and then advises logging out of a web UI
-                # that cannot clear it either.
-                held = reply.get("results") or {}
+            held = reply.get("results") or {}
+            # A sitting session can be taken over the way the vendor's own web
+            # UI does it: answer the refusal with postLogin naming that
+            # session's loggedId. Older JIDU6101 builds send a bare code -1
+            # with forcedLogin=true and the held session details instead of
+            # the newer ERR_LOGIN_DUPLICATE_ADMIN code.
+            duplicate = (code == "ERR_LOGIN_DUPLICATE_ADMIN"
+                         or (reply.get("forcedLogin") and held.get("token")
+                             and held.get("loggedId")))
+            if duplicate:
                 if held.get("token") and held.get("loggedId"):
                     print("[*] another admin session is open - taking it over "
                           "(that logs the other one out)", flush=True)
-                    self.token = held["token"].split("-", 1)[0]
+                    bearer, session = self._split_session_token(held["token"])
+                    self.token = bearer
+                    if session:
+                        self.http.cookies.set("sysauth", session,
+                                              domain=self.host, path="/")
                     post = self.call("postLogin", {
                         "loggedId": held["loggedId"],
                         "authHeader": f"Bearer {self.token}"})
@@ -243,12 +261,16 @@ class Api:
             raise IduError(f"login failed: {code} {reply.get('message', '')}")
 
         results = reply.get("results") or {}
-        self.token = self.token or results.get("token")   # takeover sets it early
-        if self.token and "-" in self.token:
-            # the reply hands back "<bearer>-<session>": the Authorization header
-            # takes the first half, the sysauth cookie the second
-            self.token, session = self.token.split("-", 1)
-            self.http.cookies.set("sysauth", session, domain=self.host, path="/")
+        if post is None:
+            combined = results.get("token")
+            if not combined:
+                raise IduError("login succeeded but returned no session token")
+            # the reply hands back "<bearer>-<session>" (or space-separated):
+            # the Authorization header takes the first half, the sysauth cookie
+            # the second
+            self.token, session = self._split_session_token(combined)
+            if session:
+                self.http.cookies.set("sysauth", session, domain=self.host, path="/")
         if not self.token:
             raise IduError("login succeeded but returned no session token")
 

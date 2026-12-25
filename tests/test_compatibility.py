@@ -97,6 +97,22 @@ class ApiLoginTests(unittest.TestCase):
         self.assertEqual(api.calls[-1][1],
                          {"loggedId": "HELD", "authHeader": "Bearer BEARER"})
 
+    def test_old_forced_login_refusal_is_taken_over_with_space_token(self):
+        refusal = {"status": "ERROR", "code": "-1", "forcedLogin": True,
+                   "message": "Already Admin Login exists",
+                   "results": {"token": "BEARER SESSION", "loggedId": "HELD",
+                               "deviceFlags": self.FLAGS}}
+        api = self._api([self.OK, refusal, self.OK])
+        with contextlib.redirect_stdout(io.StringIO()):
+            api.connect("admin", "pw")
+
+        self.assertEqual([method for method, _ in api.calls],
+                         ["preLogin", "login", "postLogin"])
+        self.assertEqual(api.token, "BEARER")
+        self.assertEqual(self._cookies(api), {"sysauth": "SESSION"})
+        self.assertEqual(api.calls[-1][1],
+                         {"loggedId": "HELD", "authHeader": "Bearer BEARER"})
+
     def test_duplicate_admin_without_a_logged_id_still_waits(self):
         refusal = {"status": "ERROR", "code": "ERR_LOGIN_DUPLICATE_ADMIN",
                    "results": {}}
